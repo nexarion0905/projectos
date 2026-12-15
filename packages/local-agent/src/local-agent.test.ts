@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { inspectProject, parseManifest, resolveSafeFile, sanitizeRepositoryUrl } from './manifest.js';
@@ -41,6 +41,37 @@ describe('ProjectOS Local Agent safety', () => {
     await expect(resolveSafeFile(root, '..\\secret.txt')).rejects.toThrow(/escapes|relative/);
     await expect(resolveSafeFile(root, 'linked/secret.txt')).rejects.toThrow(/Symbolic links/);
     await expect(resolveSafeFile(root, '.env')).rejects.toThrow(/not allowed/);
+  });
+
+  it('resolves ordinary nested paths with either separator', async () => {
+    const root = await temp();
+    await mkdir(path.join(root, 'docs'));
+    const file = path.join(root, 'docs', 'guide.md');
+    await writeFile(file, '# Guide');
+    const expected = path.join(await realpath(root), 'docs', 'guide.md');
+    await expect(resolveSafeFile(root, 'docs/guide.md')).resolves.toBe(expected);
+    await expect(resolveSafeFile(root, 'docs\\guide.md')).resolves.toBe(expected);
+  });
+
+  it.each([
+    '../outside.txt', '..\\outside.txt', 'docs/../guide.md', 'docs\\..\\guide.md',
+    'docs/./guide.md', './guide.md', 'docs//guide.md', 'docs/',
+    '/outside.txt', 'C:/outside.txt', 'C:relative.txt', '\\\\server\\share\\file.txt',
+    'docs/file.txt:stream', 'docs/guide.md.', 'docs/guide.md ',
+    'docs/CON.txt', 'docs/CON .txt', 'docs/NUL', 'docs/COM1.log', 'docs/LPT1',
+    'docs/guide\0.md', 'docs/guide\x01.md', 'docs/guide?.md',
+  ])('rejects non-portable or ambiguous paths before resolution (%s)', async (relative) => {
+    const root = await temp();
+    await expect(resolveSafeFile(root, relative)).rejects.toThrow(/relative|escapes|not allowed/);
+  });
+
+  it('applies sensitive-name and symlink restrictions to both separators', async () => {
+    const root = await temp(); const outside = await temp();
+    await mkdir(path.join(root, 'docs'));
+    await symlink(outside, path.join(root, 'docs', 'linked'), 'junction');
+    await expect(resolveSafeFile(root, 'docs/.env')).rejects.toThrow(/not allowed/);
+    await expect(resolveSafeFile(root, 'docs\\.env')).rejects.toThrow(/not allowed/);
+    await expect(resolveSafeFile(root, 'docs\\linked\\guide.md')).rejects.toThrow(/Symbolic links/);
   });
 
   it('refuses to restore into an existing directory without changing its contents', async () => {
