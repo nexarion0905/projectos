@@ -99,12 +99,30 @@ export async function inspectProject(folder: string, name?: string): Promise<Pro
 export function parseManifest(input: unknown): ProjectManifest { return manifestSchema.parse(input); }
 
 export async function resolveSafeFile(root: string, relative: string): Promise<string> {
-  if (!relative || path.isAbsolute(relative) || relative.includes('\0')) throw new Error('Path must be relative to the registered project root.');
+  // Manifests use portable paths; interpret both separators the same on every host.
+  const portable = relative.replace(/\\/g, '/');
+  if (!portable || portable.startsWith('/') || /^[a-z]:/i.test(portable) || portable.includes('\0')) {
+    throw new Error('Path must be relative to the registered project root.');
+  }
+  const portableSegments = portable.split('/');
+  // Reject ambiguous components before path.resolve erases them. A portable
+  // manifest must not rely on Windows alternate streams, device names or
+  // trailing-dot/space aliases that could change the meaning of a path.
+  if (portableSegments.some((segment) =>
+    !segment || segment === '.' || segment === '..' ||
+    /[<>:"|?*]/.test(segment) || [...segment].some((character) => character.charCodeAt(0) < 32) || /[. ]$/.test(segment) ||
+    /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?: *\.| *$)/i.test(segment)
+  )) {
+    throw new Error('Path must be a portable relative path without ambiguous components.');
+  }
   const rootReal = await realpath(root);
-  const target = path.resolve(rootReal, relative);
-  if (target === rootReal || !target.startsWith(rootReal + path.sep)) throw new Error('Path escapes the registered project root.');
-  const segments = path.relative(rootReal, target).split(path.sep);
-  if (segments.some((segment) => segment === '..') || sensitiveName.test(segments.join('/'))) throw new Error('Access to this path is not allowed.');
+  const target = path.resolve(rootReal, ...portableSegments);
+  const fromRoot = path.relative(rootReal, target);
+  if (!fromRoot || fromRoot === '..' || fromRoot.startsWith('..' + path.sep) || path.isAbsolute(fromRoot)) {
+    throw new Error('Path escapes the registered project root.');
+  }
+  const segments = fromRoot.split(path.sep);
+  if (sensitiveName.test(segments.join('/'))) throw new Error('Access to this path is not allowed.');
   let cursor = rootReal;
   for (const segment of segments) {
     cursor = path.join(cursor, segment);
